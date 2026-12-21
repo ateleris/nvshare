@@ -31,8 +31,8 @@ import (
 const (
 	LibNvshareHostPath          = "/var/run/nvshare/libnvshare.so"
 	LibNvshareContainerPath     = "/usr/lib/nvshare/libnvshare.so"
-	SocketHostPath              = "/var/run/nvshare/scheduler.sock"
-	SocketContainerPath         = "/var/run/nvshare/scheduler.sock"
+	SchedulerSocketHostDir      = "/var/run/nvshare/scheduler"
+	SchedulerSocketContainerDir = "/var/run/nvshare/scheduler"
 	NvshareVirtualDevicesEnvVar = "NVSHARE_VIRTUAL_DEVICES"
 	NvidiaDevicesEnvVar         = "NVIDIA_VISIBLE_DEVICES"
 	NvidiaExposeMountDir        = "/var/run/nvidia-container-devices"
@@ -123,6 +123,14 @@ func main() {
 	}
 
 	log.Printf("Read UUID = %s", UUID)
+
+	/*
+	 * Pods get the directory of the scheduler socket mounted, so it must
+	 * exist before the first pod starts, even if the scheduler has not.
+	 */
+	if err := os.MkdirAll(SchedulerSocketHostDir, 0o711); err != nil {
+		log.Fatalf("Failed to create %s: %v", SchedulerSocketHostDir, err)
+	}
 
 	metricsPort := DefaultMetricsPort
 	if value, exists := os.LookupEnv(MetricsPortEnvVar); exists {

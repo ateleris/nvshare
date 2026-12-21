@@ -139,6 +139,22 @@ A larger TQ favors throughput, a smaller one favors responsiveness.
 - Do not go below about 10 seconds. An application that just got the lock needs a few seconds to fetch its pages before it can compute.
 - For a set of batch jobs, a very large TQ minimizes the total completion time. Without `nvshare` they would not fit in memory together and would have to run one after another. With `nvshare` only their GPU parts run serialized, their CPU parts run in parallel, and each job holds the GPU only while it has GPU work.
 
+### Restarts
+
+The scheduler can restart while applications run, for example when its pod is replaced:
+
+- An application that loses the connection to the scheduler uses the GPU freely, as with the anti-thrashing mode off. None of its GPU calls wait for a scheduler that is gone.
+- It tries to connect again every second and warns every minute that it cannot. Once the scheduler is back, the application waits for the work it submitted in the meantime, registers again, reports its allocated memory and asks for the lock the next time it computes.
+- An application that starts while the scheduler is down runs the same way and connects once the scheduler is up. Connecting gives up after 5 seconds, so a scheduler that accepts no connections delays the start of an application by at most that long.
+- An application that finds no directory for the scheduler socket stops at the start, as it can never reach a scheduler.
+- The scheduler starts with empty totals, so the counters in the metrics restart.
+
+A scheduler that is still running but hangs or is stopped is not covered: GPU calls that wait for the lock keep waiting until it continues or exits.
+
+On Kubernetes, the device plugin mounts the directory of the scheduler socket into the pods, not the socket itself, so that the pods see the socket of a restarted scheduler. A restart of the device plugin does not affect running pods. They keep the `libnvshare.so` they started with until they are recreated.
+
+Pods that a device plugin older than v1.5.0 allocated have the socket itself mounted, and the kubelet keeps that allocation when a container restarts. Their applications cannot reach a v1.5.0 scheduler, and a restarted container stops at the start. Recreate such pods, do not only restart their containers, and update the scheduler and the device plugin together.
+
 ### Memory oversubscription for a single process
 
 Every co-located process can use the whole physical GPU memory. By default a single process cannot allocate more than that, because it would thrash on its own, regardless of other processes. An application that tries gets `CUDA_ERROR_OUT_OF_MEMORY`.
@@ -285,7 +301,7 @@ sudo install nvsharectl /usr/local/bin/
 
 ### Test
 
-`tests/client-e2e.sh` tests `libnvshare` without a GPU. It runs a scripted application against a fake CUDA driver and a real scheduler, and checks that every kind of GPU work waits for the lock, that CUDA graph captures survive, and that the memory reports arrive. It needs `gcc` and `make`, and no root:
+`tests/client-e2e.sh` tests `libnvshare` without a GPU. It runs a scripted application against a fake CUDA driver and a real scheduler, and checks that every kind of GPU work waits for the lock, that CUDA graph captures survive, that the memory reports arrive, that applications survive a restart or crash of the scheduler and do not hang on a stopped one, and that they stop without the socket directory. It needs `gcc` and `make`, and no root:
 
 ```bash
 tests/client-e2e.sh
@@ -327,7 +343,7 @@ Environment variables of the scheduler and the device plugin:
 | `NVSHARE_DEBUG=1` | scheduler | Print debug logs. |
 | `NVSHARE_TQ` | scheduler | Time quantum in seconds at startup, 30 by default. `nvsharectl -T` changes it until the next restart. |
 | `NVSHARE_PARALLEL=0` | scheduler | Start with parallel use turned off. `nvsharectl -P` changes it until the next restart. |
-| `NVSHARE_SOCK_DIR` | scheduler, application | Directory of the scheduler socket, `/var/run/nvshare` by default. The scheduler and its applications need the same value. Meant for tests: the device plugin always uses the default. |
+| `NVSHARE_SOCK_DIR` | scheduler, application | Directory of the nvshare sockets, `/var/run/nvshare` by default. The scheduler socket is in its `scheduler` subdirectory. The scheduler and its applications need the same value. Meant for tests: the device plugin always uses the default. |
 | `NVSHARE_VIRTUAL_DEVICES` | device plugin | Number of `nvshare.com/gpu` devices to offer per GPU. Required, 10 in the provided manifest. |
 | `NVSHARE_METRICS_PORT` | device plugin | Port of the metrics endpoint, 8080 by default. |
 

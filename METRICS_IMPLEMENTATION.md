@@ -56,7 +56,7 @@ From the device plugin itself, with labels `node`, `reason`:
 - **Lock time is exclusive only while pods take turns.** While `nvshare_scheduler_parallel` is 1, several pods hold the lock at once and share the GPU, so the held time of all pods on a node can add up to more than one GPU-second per second. A pod still gives up the lock when it has no GPU work, so held time remains the time a pod was computing.
 - **Reported memory is allocated memory.** It is what the scheduler bases parallel use on, plus 1.5 GiB per process. It is neither the memory a pod actively uses nor what currently resides on the GPU.
 - **Counters include the hold in progress** and advance at least every 10 seconds.
-- **Counters restart when the scheduler restarts**, not when the device plugin restarts. `increase()` and `rate()` handle the reset.
+- **Counters restart when the scheduler restarts**, not when the device plugin restarts. `increase()` and `rate()` handle the reset. The processes of a pod connect to the new scheduler within seconds, so the pod keeps its series.
 - **A pod's series disappear** about five minutes after its last process disconnected.
 - **Nothing is counted while the scheduler is off.** With `nvshare_scheduler_enabled == 0` all pods use the GPU freely and no lock is held.
 - **`gpu_uuid` is the UUID of the physical GPU**, as long as the NVIDIA device plugin identifies GPUs by UUID (its default). It is then the same value the NVIDIA DCGM exporter puts in its `UUID` label.
@@ -141,5 +141,5 @@ The manifests pin all images to one release tag (`scheduler-vX.Y.Z`, `device-plu
 ## Tests
 
 - `tests/metrics-e2e.sh` runs the real scheduler and device plugin with scripted fake clients and checks the exported values, including parallel use and a device plugin restart. It needs no GPU.
-- `tests/kind-e2e.sh` deploys the manifests to a kind cluster and checks that a client claiming to be another pod is reported as the pod it runs in.
+- `tests/kind-e2e.sh` deploys the manifests to a kind cluster and checks that a client claiming to be another pod is reported as the pod it runs in, and that a running pod still reaches the scheduler after the scheduler and the device plugin restarted.
 - `go test` in `kubernetes/device-plugin` checks the wire format against files generated from the C structs (`testdata/gen_wire_golden.c`) and the exported metrics.

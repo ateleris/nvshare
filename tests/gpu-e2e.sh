@@ -18,7 +18,7 @@ RESERVE_MIB=1536
 GRAPH=("" "" "--graph")
 
 LOGS=$(mktemp -d)
-SOCK=/var/run/nvshare/scheduler.sock
+SOCK=/var/run/nvshare/scheduler/scheduler.sock
 SCHED_PID=
 failed=0
 

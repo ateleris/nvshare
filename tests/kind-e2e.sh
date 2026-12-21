@@ -16,6 +16,7 @@ diagnose() {
     kubectl -n "$NS" logs -l name=nvshare-scheduler --all-containers --tail=100 || true
     kubectl -n "$NS" logs -l name=nvshare-device-plugin --all-containers --tail=100 || true
     kubectl describe pod nvshare-e2e || true
+    kubectl describe pod nvshare-restart || true
 }
 
 cleanup() {
@@ -72,7 +73,7 @@ kubectl run nvshare-e2e --restart=Never --image="$IMAGE:scheduler-e2e" \
         echo "LD_PRELOAD=$LD_PRELOAD"
         echo "NVIDIA_VISIBLE_DEVICES=$NVIDIA_VISIBLE_DEVICES"
         test -f /usr/lib/nvshare/libnvshare.so
-        test -S /var/run/nvshare/scheduler.sock
+        test -S /var/run/nvshare/scheduler/scheduler.sock
         nvsharectl -T 31'
 kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/nvshare-e2e --timeout=120s
 
@@ -111,4 +112,33 @@ if metrics | grep -E 'other-namespace|other-pod'; then
     exit 1
 fi
 
-echo "PASS: device plugin registered, a pod got a virtual gpu and reached the scheduler under its real identity"
+# A running pod reaches the scheduler after the scheduler and the device
+# plugin restarted.
+kubectl run nvshare-restart --restart=Never --image="$IMAGE:scheduler-e2e" \
+    --override-type=strategic \
+    --overrides='{"apiVersion": "v1", "spec": {"containers": [{"name": "nvshare-restart",
+        "resources": {"limits": {"nvshare.com/gpu": "1"}}}]}}' \
+    --command -- sleep 3600
+kubectl wait --for=condition=Ready pod/nvshare-restart --timeout=120s
+
+# The scheduler has no readiness probe: retry until it got the new TQ.
+set_tq() {
+    for _ in $(seq 30); do
+        kubectl exec nvshare-restart -- nvsharectl -T "$1" || true
+        kubectl -n "$NS" logs -l name=nvshare-scheduler --tail=-1 | grep -q "New TQ = $1" && return 0
+        sleep 1
+    done
+    echo "FAIL: the scheduler did not get TQ $1"
+    return 1
+}
+
+set_tq 32
+kubectl -n "$NS" rollout restart ds/nvshare-scheduler
+kubectl -n "$NS" rollout status ds/nvshare-scheduler --timeout=180s
+set_tq 33
+kubectl -n "$NS" rollout restart ds/nvshare-device-plugin
+kubectl -n "$NS" rollout status ds/nvshare-device-plugin --timeout=180s
+kubectl exec nvshare-restart -- test -f /usr/lib/nvshare/libnvshare.so
+set_tq 34
+
+echo "PASS: device plugin registered, a pod got a virtual gpu, reached the scheduler under its real identity and kept reaching it across restarts"

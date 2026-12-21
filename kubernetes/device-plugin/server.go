@@ -228,10 +228,14 @@ func (m *NvshareDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.Allo
 			ReadOnly:      true,
 		}
 		mounts = append(mounts, mount)
-		/* Mount scheduler socket */
+		/*
+		 * Mount the directory of the scheduler socket, not the socket:
+		 * a restarted scheduler creates a new socket, which a mount of
+		 * the old one would hide from the pod.
+		 */
 		mount = &pluginapi.Mount{
-			HostPath:      SocketHostPath,
-			ContainerPath: SocketContainerPath,
+			HostPath:      SchedulerSocketHostDir,
+			ContainerPath: SchedulerSocketContainerDir,
 			ReadOnly:      true,
 		}
 		mounts = append(mounts, mount)

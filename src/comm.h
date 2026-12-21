@@ -44,17 +44,27 @@
 
 #define NVSHARE_SOCK_DIR          "/var/run/nvshare/"
 #define ENV_NVSHARE_SOCK_DIR      "NVSHARE_SOCK_DIR"
+/*
+ * The scheduler socket has a directory of its own, which the device plugin
+ * mounts into pods. A pod then sees the new socket of a restarted scheduler,
+ * which a mount of the socket file itself would hide.
+ */
+#define NVSHARE_SCHEDULER_SUBDIR  "scheduler"
+/* How long connect() and send() wait for a scheduler that accepts or reads nothing. */
+#define NVSHARE_CONNECT_TIMEOUT_SEC 5
 
 
 extern const char *message_type_string[];
 extern uint64_t nvshare_generate_id(void);
 extern const char *nvshare_sock_dir(void);
+extern int nvshare_get_scheduler_dir(char *dir_path);
 extern int nvshare_get_scheduler_path(char *sock_path);
 extern int nvshare_bind_and_listen(int *lsock, const char *sock_path);
 extern int nvshare_connect(int *rsock, const char *rpath);
 extern int nvshare_accept(int lsock, int *rsock);
 extern ssize_t nvshare_send_noblock(int rsock, const void *msg_p, size_t count);
 extern ssize_t nvshare_receive_noblock(int rsock, void *msg_p, size_t count);
+extern ssize_t nvshare_send_block(int rsock, const void *msg_p, size_t count);
 extern int nvshare_receive_block(int rsock, void *msg_p, size_t count);
 
 

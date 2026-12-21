@@ -642,11 +642,24 @@ static void process_msg(struct nvshare_client *client, const struct message *in_
 	}
 }
 
+/*
+ * Create a socket directory with 711 permissions. chmod() is not affected
+ * by the umask and fixes a directory that already exists.
+ */
+static void make_socket_dir(const char *dir)
+{
+	if (mkdir(dir, S_IRWXU | S_IXGRP | S_IXOTH) != 0 && errno != EEXIST)
+		log_fatal("Could not create socket directory %s", dir);
+	if (chmod(dir, S_IRWXU | S_IXGRP | S_IXOTH) != 0)
+		log_fatal("chmod() failed for %s", dir);
+}
+
 int main(int argc __attribute__((unused)), char *argv[] __attribute__((unused)))
 {
+	char scheduler_dir[NVSHARE_SOCK_PATH_MAX];
 	pthread_t timer_tid;
 	struct nvshare_client *client;
-	int ret, err, lsock, rsock, num_fds;
+	int ret, lsock, rsock, num_fds;
 	char *debug_val, *tq_val, *parallel_val;
 	pthread_condattr_t timer_cv_attr;
 	struct message in_msg = {0};
@@ -676,22 +689,13 @@ int main(int argc __attribute__((unused)), char *argv[] __attribute__((unused)))
 	 *    2. Can read meta-information (permissions, timestamps, size)
 	 *       about a file if the file name is known
 	 */
-	if (nvshare_get_scheduler_path(nvscheduler_socket_path) != 0)
+	if (nvshare_get_scheduler_dir(scheduler_dir) != 0 ||
+	    nvshare_get_scheduler_path(nvscheduler_socket_path) != 0)
 		log_fatal("The path of the scheduler socket in %s is too long",
 			  nvshare_sock_dir());
 
-	err = mkdir(nvshare_sock_dir(), S_IRWXU | S_IXGRP | S_IXOTH);
-	if (err != 0 && errno != EEXIST)
-		log_fatal("Could not create scheduler socket directory %s",
-			  nvshare_sock_dir());
-
-	/*
-	 * Unconditionally call chmod(), as it is not affected by umask, to
-	 * ensure that the directory has the correct (aforementioned) 711
-	 * permissions.
-	 */
-	if (chmod(nvshare_sock_dir(), S_IRWXU | S_IXGRP | S_IXOTH) != 0)
-		log_fatal("chmod() failed for %s", nvshare_sock_dir());
+	make_socket_dir(nvshare_sock_dir());
+	make_socket_dir(scheduler_dir);
 
 	/* TODO: Enable setting this dynamically through an envvar/conffile */
 	scheduler_on = 1;
