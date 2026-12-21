@@ -61,7 +61,7 @@ func TestAllocate_EnvExposure(t *testing.T) {
 
 	wantMounts := []*pluginapi.Mount{
 		{HostPath: LibNvshareHostPath, ContainerPath: LibNvshareContainerPath, ReadOnly: true},
-		{HostPath: SocketHostPath, ContainerPath: SocketContainerPath, ReadOnly: true},
+		{HostPath: SchedulerSocketHostDir, ContainerPath: SchedulerSocketContainerDir, ReadOnly: true},
 	}
 	if !reflect.DeepEqual(got.Mounts, wantMounts) {
 		t.Errorf("got mounts %v, want %v", got.Mounts, wantMounts)

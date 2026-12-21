@@ -33,6 +33,7 @@
 #include <inttypes.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #include "comm.h"
 #include "common.h"
@@ -79,14 +80,31 @@ const char *nvshare_sock_dir(void)
 }
 
 
-/* Stores the path to the nvshare-scheduler socket in sock_path. */
-int nvshare_get_scheduler_path(char *sock_path)
+/* Stores the directory of the nvshare-scheduler socket in dir_path. */
+int nvshare_get_scheduler_dir(char *dir_path)
 {
 	const char *dir = nvshare_sock_dir();
 	int ret;
 
-	ret = snprintf(sock_path, NVSHARE_SOCK_PATH_MAX, "%s%sscheduler.sock",
-		       dir, dir[strlen(dir) - 1] == '/' ? "" : "/");
+	ret = snprintf(dir_path, NVSHARE_SOCK_PATH_MAX, "%s%s%s", dir,
+		       dir[strlen(dir) - 1] == '/' ? "" : "/",
+		       NVSHARE_SCHEDULER_SUBDIR);
+	if (ret < 0 || (size_t)ret >= NVSHARE_SOCK_PATH_MAX)
+		return -1;
+	return 0;
+}
+
+
+/* Stores the path to the nvshare-scheduler socket in sock_path. */
+int nvshare_get_scheduler_path(char *sock_path)
+{
+	char dir[NVSHARE_SOCK_PATH_MAX];
+	int ret;
+
+	if (nvshare_get_scheduler_dir(dir) != 0)
+		return -1;
+	ret = snprintf(sock_path, NVSHARE_SOCK_PATH_MAX, "%s/scheduler.sock",
+		       dir);
 	if (ret < 0 || (size_t)ret >= NVSHARE_SOCK_PATH_MAX)
 		return -1;
 	return 0;
@@ -135,13 +153,22 @@ out:
 
 static int nvshare_unix_connect(int *sock, const char *path, int socket_type)
 {
+	struct timeval timeout = { NVSHARE_CONNECT_TIMEOUT_SEC, 0 };
 	int ret = 0;
 	struct sockaddr_un addr;
 
-	if ((*sock = socket(AF_UNIX, socket_type, 0)) < 0) {
+	/* Not inherited across exec(), so a child cannot keep it open. */
+	if ((*sock = socket(AF_UNIX, socket_type | SOCK_CLOEXEC, 0)) < 0) {
 		ret = -errno;
 		log_info("Failed to create UNIX socket");
 		goto out;
+	}
+
+	/* connect() waits while the backlog is full, send() while nobody reads. */
+	if (setsockopt(*sock, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+		       sizeof(timeout)) != 0) {
+		ret = -errno;
+		goto out_with_sock;
 	}
 
 	memset(&addr, 0, sizeof(addr));
@@ -151,7 +178,7 @@ static int nvshare_unix_connect(int *sock, const char *path, int socket_type)
 	ret = connect(*sock, (struct sockaddr *)&addr, sizeof(addr));
 	if (ret != 0) {
 		ret = -errno;
-		log_info("Failed to connect to UNIX socket at %s\n", path);
+		log_debug("Failed to connect to UNIX socket at %s", path);
 		goto out_with_sock;
 	}
 
@@ -221,6 +248,23 @@ ssize_t nvshare_receive_noblock(int rsock, void *msg_p, size_t count)
 	/* Clear the message buffer */
 	memset(msg_p, 0, count);
 	return RETRY_INTR(read(rsock, msg_p, count));
+}
+
+
+/* Send a whole message on a blocking socket, without raising SIGPIPE. */
+ssize_t nvshare_send_block(int rsock, const void *msg_p, size_t count)
+{
+	size_t sent = 0;
+	ssize_t ret;
+
+	while (sent < count) {
+		ret = RETRY_INTR(send(rsock, (const char *)msg_p + sent,
+				      count - sent, MSG_NOSIGNAL));
+		if (ret < 0)
+			return ret;
+		sent += ret;
+	}
+	return sent;
 }
 
 

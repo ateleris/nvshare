@@ -29,6 +29,10 @@
 #include <sys/stat.h>
 #include <semaphore.h>
 #include <errno.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <string.h>
+#include <time.h>
 
 #include "comm.h"
 #include "common.h"
@@ -37,6 +41,9 @@
 
 #define MEM_REPORT_STEP_MIB 64
 #define CAPTURE_WAIT_SEC 5
+#define RECONNECT_INTERVAL_SEC 1
+#define REGISTER_TIMEOUT_SEC 5
+#define UNREACHABLE_WARN_SEC 60
 
 void *client_fn(void *arg __attribute__((unused)));
 void *release_early_fn(void *arg __attribute__((unused)));
@@ -47,9 +54,15 @@ pthread_mutex_t global_mutex;
 pthread_cond_t own_lock_cv;
 pthread_cond_t release_early_cv;
 sem_t got_initial_sched_status;
-struct message req_lock_msg = {0};
 CUcontext cuda_ctx;
-int rsock;
+/*
+ * The connection to the scheduler. Only the client thread opens and closes
+ * rsock, and only while holding global_mutex, which also serializes every
+ * write to it. While connected is 0, scheduler_on is 0 and own_lock is 1:
+ * the application uses the GPU freely until the client thread reconnects.
+ */
+int rsock = -1;
+int connected;
 int scheduler_on;
 int release_early_check_interval = 5;
 int own_lock;
@@ -58,6 +71,8 @@ int did_work;
 size_t reported_mem_mib;
 uint64_t nvshare_client_id;
 char nvscheduler_socket_path[NVSHARE_SOCK_PATH_MAX];
+struct message register_msg;
+time_t next_unreachable_warn; /* Client thread only */
 
 
 static void cuda_sync_context(void) {
@@ -92,15 +107,52 @@ static size_t allocated_mem_mib(void)
 }
 
 
-static void send_mem_usage(size_t mib)
+/*
+ * The scheduler is gone. Use the GPU freely, as when the scheduler is off,
+ * until the client thread has reconnected. Called with global_mutex held.
+ */
+static void lose_scheduler(void)
+{
+	if (connected) {
+		log_warn("Lost the connection to nvshare-scheduler, using the GPU"
+			 " without it until it is back");
+		connected = 0;
+		/* Wakes the client thread up if it is waiting for a message. */
+		shutdown(rsock, SHUT_RDWR);
+	}
+	scheduler_on = 0;
+	own_lock = 1;
+	need_lock = 0;
+	true_or_exit(pthread_cond_broadcast(&own_lock_cv) == 0);
+}
+
+
+/* Called with global_mutex held. */
+static int send_to_scheduler(enum message_type type, const char *data)
 {
 	struct message msg = {0};
 
-	msg.type = MEM_USAGE;
+	msg.type = type;
 	msg.id = nvshare_client_id;
-	snprintf(msg.data, sizeof(msg.data), "%zu", mib);
-	true_or_exit(write_whole(rsock, &msg, sizeof(msg)) == sizeof(msg));
-	log_debug("Sent %s (%zu MiB)", message_type_string[msg.type], mib);
+	if (data != NULL)
+		strlcpy(msg.data, data, sizeof(msg.data));
+	if (!connected ||
+	    nvshare_send_block(rsock, &msg, sizeof(msg)) != sizeof(msg)) {
+		lose_scheduler();
+		return -1;
+	}
+	return 0;
+}
+
+
+static void send_mem_usage(size_t mib)
+{
+	char data[MSG_DATA_LEN];
+
+	snprintf(data, sizeof(data), "%zu", mib);
+	if (send_to_scheduler(MEM_USAGE, data) != 0)
+		return;
+	log_debug("Sent %s (%zu MiB)", message_type_string[MEM_USAGE], mib);
 	reported_mem_mib = mib;
 }
 
@@ -157,7 +209,8 @@ void continue_with_lock(void)
 		 */
 		if (need_lock == 0) {
 			need_lock = 1;
-			true_or_exit(write_whole(rsock, &req_lock_msg, sizeof(req_lock_msg)) == sizeof(req_lock_msg));
+			if (send_to_scheduler(REQ_LOCK, NULL) != 0)
+				continue; /* Lost the scheduler, own_lock is 1 */
 		}
 
 		true_or_exit(pthread_cond_wait(&own_lock_cv, &global_mutex) == 0);
@@ -238,15 +291,12 @@ out_ns_none:
  * 1. Initialize all locking primitives
  * 2. Create the client thread.
  * 3. Create the early releaser thread.
- * 4. Fill in the globally visible req_lock_msg, that the
- *    app threads will send to the nvshare-scheduler to request
- *    the GPU lock.
  */
 void initialize_client(void)
 {
 	scheduler_on = 0;
 	cuda_ctx = NULL;
-	own_lock = 0;
+	own_lock = 1; /* Until the client thread has registered */
 	need_lock = 0;
 
 	true_or_exit(pthread_cond_init(&own_lock_cv, NULL) == 0);
@@ -262,10 +312,132 @@ void initialize_client(void)
 
 	true_or_exit(pthread_create(&release_early_thread_tid, NULL,
 		     release_early_fn, NULL) == 0);
+}
 
-	memset(&req_lock_msg, 0, sizeof(req_lock_msg));
-	req_lock_msg.type = REQ_LOCK;
-	req_lock_msg.id = nvshare_client_id;
+
+/*
+ * Connect to the scheduler and register. Returns the socket, or -1. Touches
+ * no shared state, so it runs without global_mutex.
+ */
+static int register_with_scheduler(struct message *reply, uint64_t *id)
+{
+	struct timeval timeout = { REGISTER_TIMEOUT_SEC, 0 };
+	struct timeval no_timeout = { 0, 0 };
+	int sock, err;
+
+	if (nvshare_connect(&sock, nvscheduler_socket_path) != 0)
+		return -1;
+	errno = EPROTO; /* Reported for a short or unexpected reply */
+	if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+		       sizeof(timeout)) != 0 ||
+	    nvshare_send_block(sock, &register_msg, sizeof(register_msg)) !=
+		       sizeof(register_msg) ||
+	    nvshare_receive_block(sock, reply, sizeof(*reply)) !=
+		       sizeof(*reply) ||
+	    (reply->type != SCHED_ON && reply->type != SCHED_OFF) ||
+	    sscanf(reply->data, "%" SCNx64, id) != 1 ||
+	    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &no_timeout,
+		       sizeof(no_timeout)) != 0) {
+		err = errno;
+		log_debug("Registering with nvshare-scheduler failed");
+		close(sock);
+		errno = err;
+		return -1;
+	}
+	log_debug("Received %s", message_type_string[reply->type]);
+	return sock;
+}
+
+
+static time_t monotonic_sec(void)
+{
+	struct timespec now;
+
+	true_or_exit(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+	return now.tv_sec;
+}
+
+
+/*
+ * Without the directory of the socket the scheduler can never be reached, so
+ * fail instead of running unscheduled for good. A scheduler that is down is
+ * waited for, with a warning every UNREACHABLE_WARN_SEC.
+ */
+static void scheduler_unreachable(int first, int err)
+{
+	char dir[NVSHARE_SOCK_PATH_MAX];
+	struct stat st;
+
+	if (first) {
+		true_or_exit(nvshare_get_scheduler_dir(dir) == 0);
+		if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))
+			log_fatal("%s does not exist: the pod was allocated by an"
+				  " older nvshare device plugin and must be"
+				  " recreated, or NVSHARE_SOCK_DIR is wrong", dir);
+	}
+	if (first || monotonic_sec() >= next_unreachable_warn) {
+		log_warn("Cannot reach nvshare-scheduler at %s (%s), using the"
+			 " GPU without it until it is reachable",
+			 nvscheduler_socket_path, strerror(err));
+		next_unreachable_warn = monotonic_sec() + UNREACHABLE_WARN_SEC;
+	}
+}
+
+
+/*
+ * Register with the scheduler and start using the new connection. The memory
+ * report goes out before any REQ_LOCK can, so a scheduler that restarted
+ * knows the memory of the client before it hands it the lock.
+ */
+static void connect_to_scheduler(int first)
+{
+	struct message reply;
+	uint64_t id;
+	int sock, sync = 0;
+
+	sock = register_with_scheduler(&reply, &id);
+	if (sock < 0) {
+		scheduler_unreachable(first, errno);
+		return;
+	}
+
+	/*
+	 * As before a lock release, finish the work submitted without the
+	 * scheduler, so that the next holder of the lock has the GPU alone.
+	 */
+	if (reply.type == SCHED_ON) {
+		true_or_exit(pthread_mutex_lock(&capture_mutex) == 0);
+		sync = wait_for_captures();
+	}
+	true_or_exit(pthread_mutex_lock(&global_mutex) == 0);
+	if (sync && cuda_ctx != NULL)
+		cuda_sync_context();
+	rsock = sock;
+	connected = 1;
+	nvshare_client_id = id;
+	need_lock = 0;
+	scheduler_on = (reply.type == SCHED_ON);
+	own_lock = !scheduler_on;
+	reported_mem_mib = 0;
+	if (allocated_mem_mib() > 0)
+		send_mem_usage(allocated_mem_mib());
+	true_or_exit(pthread_mutex_unlock(&global_mutex) == 0);
+	if (reply.type == SCHED_ON)
+		true_or_exit(pthread_mutex_unlock(&capture_mutex) == 0);
+
+	if (first) log_info("Successfully initialized nvshare GPU");
+	else log_info("Reconnected to nvshare-scheduler");
+	log_info("Client ID = %016" PRIx64, id);
+}
+
+
+/* Called by the client thread with global_mutex held. */
+static void close_connection(void)
+{
+	lose_scheduler();
+	true_or_exit(close(rsock) == 0 || errno == EINTR);
+	rsock = -1;
+	next_unreachable_warn = monotonic_sec() + UNREACHABLE_WARN_SEC;
 }
 
 
@@ -274,17 +446,15 @@ void initialize_client(void)
  * Does the following:
  * 1. Registers client to the nvshare-scheduler
  * 2. Listens for messages from the nvshare-scheduler on a persistent connection
+ * 3. Reconnects and registers again when the connection breaks, for example
+ *    because the scheduler restarted
  */
 void *client_fn(void *arg __attribute__((unused)))
 {
 	struct message in_msg;
-	struct message out_msg;
 	CUresult cu_err = CUDA_SUCCESS;
 	size_t gpu_mib;
 	int captures_ended;
-
-	memset(&out_msg, 0, sizeof(out_msg));
-	out_msg.id = 1234;
 
 	/*
 	 * Block every signal for this thread. We want the main thread of the
@@ -300,70 +470,48 @@ void *client_fn(void *arg __attribute__((unused)))
 		log_fatal("cuInit failed when initializing client");
 
 	if (getenv("KUBERNETES_SERVICE_HOST")) {
-		read_pod_namespace(out_msg.pod_namespace, sizeof(out_msg.pod_namespace));
-		read_pod_name(out_msg.pod_name, sizeof(out_msg.pod_name));
+		read_pod_namespace(register_msg.pod_namespace, sizeof(register_msg.pod_namespace));
+		read_pod_name(register_msg.pod_name, sizeof(register_msg.pod_name));
 	} else {
-		strlcpy(out_msg.pod_namespace, "none", sizeof(out_msg.pod_namespace));
-		strlcpy(out_msg.pod_name, "none", sizeof(out_msg.pod_name));
+		strlcpy(register_msg.pod_namespace, "none", sizeof(register_msg.pod_namespace));
+		strlcpy(register_msg.pod_name, "none", sizeof(register_msg.pod_name));
 	}
 
-	log_debug("NVSHARE_POD_NAME = %s", out_msg.pod_name);
-	log_debug("NVSHARE_POD_NAMESPACE = %s", out_msg.pod_namespace);
+	log_debug("NVSHARE_POD_NAME = %s", register_msg.pod_name);
+	log_debug("NVSHARE_POD_NAMESPACE = %s", register_msg.pod_namespace);
 
 	true_or_exit(nvshare_get_scheduler_path(nvscheduler_socket_path) == 0);
 
-	out_msg.type = REGISTER;
+	register_msg.type = REGISTER;
 	gpu_mib = gpu_mem_mib();
 	if (gpu_mib > 0)
-		snprintf(out_msg.data, sizeof(out_msg.data), "%zu", gpu_mib);
+		snprintf(register_msg.data, sizeof(register_msg.data), "%zu", gpu_mib);
 	else log_warn("Could not determine the size of the GPU memory");
 
-	true_or_exit(nvshare_connect(&rsock, nvscheduler_socket_path) == 0);
-	true_or_exit(write_whole(rsock, &out_msg, sizeof(out_msg)) == sizeof(out_msg));
-	log_debug("Sent %s", message_type_string[out_msg.type]);
-
-	/*
-	 * Obtain the inital nvshare-scheduler status
-	 */
-	true_or_exit(nvshare_receive_block(rsock, &in_msg, sizeof(in_msg)) == sizeof(in_msg));
-	switch (in_msg.type) {
-	case SCHED_ON:
-		log_debug("Received %s", message_type_string[in_msg.type]);
-
-		true_or_exit(sscanf(in_msg.data, "%" SCNx64, &nvshare_client_id) == 1);
-		log_info("Successfully initialized nvshare GPU");
-		log_info("Client ID = %016" PRIx64, nvshare_client_id);
-		scheduler_on = 1;
-		own_lock = 0;
-		need_lock = 0;
-		break;
-
-	case SCHED_OFF:
-		log_debug("Received %s", message_type_string[in_msg.type]);
-
-		true_or_exit(sscanf(in_msg.data, "%" SCNx64, &nvshare_client_id) == 1);
-		log_info("Successfully initialized nvshare GPU");
-		log_info("Client ID = %016" PRIx64, nvshare_client_id);
-		scheduler_on = 0;
-		own_lock = 1;
-		need_lock = 0;
-
-		break;
-	default:
-		log_fatal("Got message with type (%d) instead of initial"
-			  " nvshare-scheduler status", (int)in_msg.type);
-		break;
-	}
-
-	/* The ID will not change henceforth. Fill it in now. */
-	memset(&out_msg, 0, sizeof(out_msg));
-	out_msg.id = nvshare_client_id;
-
+	connect_to_scheduler(1);
 	true_or_exit(sem_post(&got_initial_sched_status) == 0);
 
 	while (1) {
-		true_or_exit(nvshare_receive_block(rsock, &in_msg, sizeof(in_msg)) == sizeof(in_msg));
+		/* Only this thread changes rsock, so it can read it unlocked. */
+		if (rsock < 0) {
+			sleep(RECONNECT_INTERVAL_SEC);
+			connect_to_scheduler(0);
+			continue;
+		}
+
+		if (nvshare_receive_block(rsock, &in_msg, sizeof(in_msg)) != sizeof(in_msg)) {
+			true_or_exit(pthread_mutex_lock(&global_mutex) == 0);
+			close_connection();
+			true_or_exit(pthread_mutex_unlock(&global_mutex) == 0);
+			continue;
+		}
 		true_or_exit(pthread_mutex_lock(&global_mutex) == 0);
+
+		/* Another thread found the connection broken: drain it. */
+		if (!connected) {
+			true_or_exit(pthread_mutex_unlock(&global_mutex) == 0);
+			continue;
+		}
 
 		switch (in_msg.type) {
 		case LOCK_OK:
@@ -384,7 +532,8 @@ void *client_fn(void *arg __attribute__((unused)))
 				true_or_exit(pthread_mutex_lock(&capture_mutex) == 0);
 				captures_ended = wait_for_captures();
 				true_or_exit(pthread_mutex_lock(&global_mutex) == 0);
-				if (own_lock == 1) {
+				/* Another thread may have lost the scheduler meanwhile. */
+				if (own_lock == 1 && scheduler_on) {
 					own_lock = 0; /* Block work submission */
 					if (captures_ended)
 						cuda_sync_context(); /* Ensure all submitted work done */
@@ -392,9 +541,8 @@ void *client_fn(void *arg __attribute__((unused)))
 						      " open, releasing the GPU"
 						      " lock without waiting for"
 						      " submitted work");
-					out_msg.type = LOCK_RELEASED;
-					true_or_exit(write_whole(rsock, &out_msg, sizeof(out_msg)) == sizeof(out_msg));
-					log_debug("Sent %s", message_type_string[out_msg.type]);
+					if (send_to_scheduler(LOCK_RELEASED, NULL) == 0)
+						log_debug("Sent %s", message_type_string[LOCK_RELEASED]);
 				}
 				true_or_exit(pthread_mutex_unlock(&capture_mutex) == 0);
 			}
@@ -503,14 +651,10 @@ static int is_idle(nvmlDevice_t nvml_dev)
 
 void *release_early_fn(void *arg __attribute__((unused)))
 {
-	struct message release_msg = {0};
 	struct timespec timer_end_ts = {0, 0};
 	int ret;
 	nvmlReturn_t nvml_ret;
 	nvmlDevice_t nvml_dev;
-
-	release_msg.type = LOCK_RELEASED;
-	release_msg.id = nvshare_client_id;
 
 	/*
 	 * Block every signal for this thread. We want the main thread of the
@@ -556,9 +700,10 @@ wait_remainder:
 			if (active_captures == 0 && is_idle(nvml_dev)) {
 				/* IDLE */
 				log_debug("Releasing the lock early due to inactivity");
-				true_or_exit(write_whole(rsock, &release_msg, sizeof(release_msg)) == sizeof(release_msg));
-				own_lock = 0;
-				log_debug("Sent %s", message_type_string[release_msg.type]);
+				if (send_to_scheduler(LOCK_RELEASED, NULL) == 0) {
+					own_lock = 0;
+					log_debug("Sent %s", message_type_string[LOCK_RELEASED]);
+				}
 				true_or_exit(pthread_cond_broadcast(&capture_cv) == 0);
 			}
 			true_or_exit(pthread_mutex_unlock(&capture_mutex) == 0);

@@ -58,6 +58,22 @@ app() {
         timeout 60 "$WORK/app" "$@" > "$OUT" 2> "$ERR"
 }
 
+# Like app, but in the background: BG_PID, BG_OUT and BG_ERR tell which.
+bg_app() {
+    RUN=$((RUN + 1))
+    BG_OUT=$WORK/app-$RUN.out
+    BG_ERR=$WORK/app-$RUN.err
+    NVSHARE_DEBUG=1 LD_LIBRARY_PATH=$WORK LD_PRELOAD=$ROOT/src/libnvshare.so \
+        timeout 60 "$WORK/app" "$@" > "$BG_OUT" 2> "$BG_ERR" &
+    BG_PID=$!
+}
+
+crash_scheduler() {
+    kill -9 "$SCHED_PID"
+    wait "$SCHED_PID" 2> /dev/null
+    SCHED_PID=
+}
+
 sched_count() {
     grep -c -- "$1" "$WORK/scheduler.log" || true
 }
@@ -233,6 +249,113 @@ check "an application that cannot tell the size of the GPU says so" \
 check "and so does the scheduler" [ "$(sched_count 'did not report the size of the GPU memory')" -eq 1 ]
 stop_scheduler
 
+echo "== an application survives a restart of the scheduler"
+start_scheduler
+bg_app launch:cuLaunchKernel sleep:3 launch:cuLaunchKernel
+A=$BG_PID A_OUT=$BG_OUT A_ERR=$BG_ERR
+sleep 1
+stop_scheduler
+sleep 0.5
+start_scheduler
+wait "$A"
+check "the application finished" [ $? -eq 0 ]
+check "and did all its work" grep -qx "done" "$A_OUT"
+check "it noticed that the scheduler was gone" grep -q "Lost the connection to nvshare-scheduler" "$A_ERR"
+check "it registered with the new scheduler" grep -q "Reconnected to nvshare-scheduler" "$A_ERR"
+check "and asked it for the lock" [ "$(sched_count 'Received REQ_LOCK')" -eq 1 ]
+stop_scheduler
+
+echo "== an application waiting for the lock does not hang when the scheduler crashes"
+NVSHARE_PARALLEL=0 start_scheduler 60
+bg_app loop:5:cuLaunchKernel
+A=$BG_PID
+sleep 0.5
+bg_app launch:cuLaunchKernel
+B=$BG_PID B_OUT=$BG_OUT
+sleep 0.5
+check "it waits while another application holds the lock" kill -0 "$B"
+start=$SECONDS
+crash_scheduler
+wait "$B"
+check "it finished" [ $? -eq 0 ]
+check "without waiting for the other one" [ $((SECONDS - start)) -lt 3 ]
+check "and did its work" grep -qx "done" "$B_OUT"
+wait "$A"
+check "the application that held the lock finished too" [ $? -eq 0 ]
+
+echo "== an application that starts while the scheduler is down connects once it is up"
+bg_app launch:cuLaunchKernel sleep:3 launch:cuLaunchKernel
+A=$BG_PID A_OUT=$BG_OUT A_ERR=$BG_ERR
+sleep 1
+start_scheduler
+wait "$A"
+check "the application finished" [ $? -eq 0 ]
+check "and did all its work" grep -qx "done" "$A_OUT"
+check "it said that the scheduler was not reachable" grep -q "Cannot reach nvshare-scheduler" "$A_ERR"
+check "it registered once the scheduler was up" grep -q "Reconnected to nvshare-scheduler" "$A_ERR"
+check "and asked it for the lock" [ "$(sched_count 'Received REQ_LOCK')" -eq 1 ]
+stop_scheduler
+
+echo "== a restarted scheduler learns the memory of the applications again"
+start_scheduler
+bg_app alloc:3000 sleep:4 launch:cuLaunchKernel
+A=$BG_PID
+bg_app alloc:3000 sleep:4 launch:cuLaunchKernel
+B=$BG_PID
+sleep 1
+stop_scheduler
+start_scheduler
+wait "$A" "$B"
+check "it knows they do not fit on the GPU together" \
+    [ "$(sched_count 'does not fit (9088 of 8192 MiB)')" -eq 1 ]
+stop_scheduler
+
+echo "== applications that take turns survive a crash of the scheduler"
+NVSHARE_PARALLEL=0 start_scheduler 1
+bg_app loop:6:cuLaunchKernel
+A=$BG_PID A_OUT=$BG_OUT
+bg_app loop:6:cuLaunchKernel
+B=$BG_PID B_OUT=$BG_OUT
+sleep 2
+crash_scheduler
+sleep 0.5
+NVSHARE_PARALLEL=0 start_scheduler 1
+wait "$A"
+check "the first application finished" [ $? -eq 0 ]
+wait "$B"
+check "the second application finished" [ $? -eq 0 ]
+check "the first one did all its work" grep -qx "done" "$A_OUT"
+check "and so did the second one" grep -qx "done" "$B_OUT"
+check "they took turns with the new scheduler" [ "$(sched_count 'Sent DROP_LOCK')" -ge 1 ]
+stop_scheduler
+
+echo "== an application without the directory of the scheduler socket stops"
+NO_DIR=$(mktemp -d)
+NVSHARE_SOCK_DIR=$NO_DIR app launch:cuLaunchKernel
+check "it failed" [ $? -ne 0 ]
+check "and said that the pod must be recreated" logs "must be recreated"
+check "without doing any work" [ "$(grep -cx done "$OUT")" -eq 0 ]
+rmdir "$NO_DIR"
+
+echo "== an application does not wait long for a scheduler that accepts nothing"
+start_scheduler
+kill -STOP "$SCHED_PID"
+# Fill the listen backlog of the stopped scheduler.
+for _ in $(seq 33); do "$ROOT/src/nvsharectl" -T 7 > /dev/null 2>&1; done
+start=$SECONDS
+timeout 20 "$ROOT/src/nvsharectl" -T 7 > /dev/null 2>&1
+rc=$?
+check "the backlog is full and connecting fails" [ "$rc" -ne 0 ]
+check "without hanging" [ "$rc" -ne 124 ]
+start=$SECONDS
+app launch:cuLaunchKernel
+check "an application starts anyway" [ $? -eq 0 ]
+check "within 9 seconds" [ $((SECONDS - start)) -le 9 ]
+check "and does its work" says "done"
+check "it says why it cannot reach the scheduler" logs "Resource temporarily unavailable"
+kill -CONT "$SCHED_PID"
+stop_scheduler
+
 if [ "$failed" -ne 0 ]; then
     for f in "$WORK"/scheduler.log "$WORK"/app-*.err; do
         echo "::group::$(basename "$f")"
@@ -241,4 +364,4 @@ if [ "$failed" -ne 0 ]; then
     done
     exit 1
 fi
-echo "PASS: libnvshare gates every kind of GPU work, survives stream captures and reports its memory"
+echo "PASS: libnvshare gates every kind of GPU work, survives stream captures and scheduler restarts, and reports its memory"
